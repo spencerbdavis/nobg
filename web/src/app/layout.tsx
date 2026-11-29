@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { Bricolage_Grotesque, Geist, Geist_Mono } from "next/font/google";
 import Link from "next/link";
+import Script from "next/script";
 import "./globals.css";
 
 const geistSans = Geist({ variable: "--font-geist-sans", subsets: ["latin"] });
@@ -55,6 +56,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
             Sample photos from Unsplash. Model: ISNet / DIS (Apache-2.0), on your device and on the server.
           </p>
         </footer>
+        <Script defer src="https://stats.spenc.ee/script.js" data-website-id="55e8b102-f991-42f7-ab74-1cfedcbb6af6" strategy="afterInteractive" />
       </body>
     </html>
   );
