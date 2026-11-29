@@ -31,9 +31,9 @@ services:
     volumes: ["./models:/models:ro"]
     tmpfs: ["/tmp:size=256m"]
     networks: [edge, internal]
-    mem_limit: 3g
-    memswap_limit: 3g
-    cpus: 4.0
+    mem_limit: ${NOBG_API_MEM:-3g}
+    memswap_limit: ${NOBG_API_MEM:-3g}
+    cpus: ${NOBG_API_CPUS:-4.0}   # NOBG_MAX_CONCURRENCY x NOBG_THREADS should fit in this
     pids_limit: 128
     depends_on:
       redis: { condition: service_healthy }

@@ -3,8 +3,10 @@
 # Target comes from NOBG_HOST (e.g. user@homeserver), or from a gitignored .env.deploy file.
 set -euo pipefail
 cd "$(dirname "$0")"
+# Variables already set in the environment win over .env.deploy.
+_host="${NOBG_HOST:-}"; _dir="${NOBG_DIR:-}"
 [ -f .env.deploy ] && . ./.env.deploy
-HOST="${NOBG_HOST:?set NOBG_HOST=user@host (or put it in .env.deploy)}"; DIR="${NOBG_DIR:-nobg}"
+HOST="${_host:-${NOBG_HOST:?set NOBG_HOST=user@host (or put it in .env.deploy)}}"; DIR="${_dir:-${NOBG_DIR:-nobg}}"
 rsync -az --delete --exclude __pycache__ server db tools docker-compose.yml fetch-models.sh smoke.sh .env.example .dockerignore "$HOST:$DIR/"
 ssh "$HOST" bash -s -- "$DIR" "${1:-none}" <<'REMOTE'
 set -euo pipefail
