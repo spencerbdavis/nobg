@@ -21,6 +21,27 @@ export const metadata: Metadata = {
 
 export const viewport: Viewport = { themeColor: [{ media: "(prefers-color-scheme: dark)", color: "#151412" }, { color: "#fbf8f3" }] };
 
+// Site-wide structured data: what the tool is, that it's free, and who runs it.
+const LD = {
+  "@context": "https://schema.org",
+  "@graph": [
+    { "@type": "WebSite", "@id": "https://nobg.here/#site", name: "nobg", url: "https://nobg.here/" },
+    {
+      "@type": "WebApplication",
+      "@id": "https://nobg.here/#app",
+      name: "nobg",
+      url: "https://nobg.here/",
+      description: "Free background remover. Get a transparent PNG in seconds, processed on your own device. No sign-up, no watermark.",
+      applicationCategory: "MultimediaApplication",
+      operatingSystem: "Any (web browser)",
+      browserRequirements: "Requires JavaScript. Uses WebGPU when available.",
+      isAccessibleForFree: true,
+      offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
+      featureList: ["Remove image backgrounds", "Transparent PNG export", "Solid color or blurred background", "On-device processing"],
+    },
+  ],
+};
+
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
     <html lang="en" className={`${geistSans.variable} ${geistMono.variable} ${display.variable} h-full antialiased`}>
@@ -56,7 +77,9 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
             Sample photos from Unsplash. Model: ISNet / DIS (Apache-2.0), on your device and on the server.
           </p>
         </footer>
-        <Script defer src="https://stats.spenc.ee/script.js" data-website-id="55e8b102-f991-42f7-ab74-1cfedcbb6af6" strategy="afterInteractive" />
+        <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(LD) }} />
+        {/* data-domains keeps local dev and previews out of the numbers. */}
+        <Script defer src="https://stats.spenc.ee/script.js" data-website-id="55e8b102-f991-42f7-ab74-1cfedcbb6af6" data-domains="nobg.here" strategy="afterInteractive" />
       </body>
     </html>
   );

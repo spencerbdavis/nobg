@@ -123,6 +123,11 @@ export default function Tool() {
     urls.current = [];
   };
 
+  // Umami (stats.spenc.ee) funnel: image-uploaded -> cutout-done -> result-downloaded. No file names or image data.
+  const track = (event: string, data?: Record<string, string | number>) => {
+    try { (window as unknown as { umami?: { track: (e: string, d?: object) => void } }).umami?.track(event, data); } catch {}
+  };
+
   const process = useCallback(async (file: Blob, name: string) => {
     const id = ++run.current;
     if (!file.type.startsWith("image/")) {
@@ -165,6 +170,7 @@ export default function Tool() {
         return { s: "done", src, name, file, out, res };
       });
       if (!shown) reveal();
+      track("cutout-done", { ms: Math.round(res.ms) });
     } catch (e) {
       if (id !== run.current) return;
       setState({ s: "error", src, name, file, message: (e as Error).message || "Something went wrong." });
@@ -174,7 +180,10 @@ export default function Tool() {
   const takeFiles = useCallback(
     (files: FileList | File[] | null | undefined) => {
       const f = files && Array.from(files).find((x) => x.type.startsWith("image/"));
-      if (f) process(f, baseName(f.name));
+      if (f) {
+        track("image-uploaded", { source: "file" });
+        process(f, baseName(f.name));
+      }
       else if (files && files.length) setState({ s: "error", message: "That doesn’t look like an image. Try a JPG, PNG or WebP." });
     },
     [process],
@@ -226,6 +235,7 @@ export default function Tool() {
   const trySample = async (id: string) => {
     preload();
     const blob = await (await fetch(`/samples/${id}.jpg`)).blob();
+    track("image-uploaded", { source: "sample" });
     process(blob, id);
   };
 
@@ -249,6 +259,7 @@ export default function Tool() {
 
   const download = async (withBg: boolean) => {
     if (state.s !== "done") return;
+    track("result-downloaded", { bg: withBg ? bg.kind : "none" });
     if (!withBg || bg.kind === "none") return save(state.res.png, `${state.name}-nobg.png`);
     setBusyDl(true);
     try {
