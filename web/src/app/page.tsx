@@ -1,3 +1,4 @@
+import Link from "next/link";
 import Tool from "@/components/Tool";
 
 export default function Home() {
@@ -11,6 +12,10 @@ export default function Home() {
         </h1>
         <p className="mx-auto mt-4 max-w-xl text-muted sm:text-lg">
           Clean cutouts in seconds, right in your browser. No sign-up, no watermark, full resolution.
+        </p>
+        <p className="mt-3 text-sm text-muted">
+          Coming from remove.bg? It closed on December 1.{" "}
+          <Link href="/remove-bg-alternative" className="text-accent underline">nobg is a free remove.bg alternative</Link>.
         </p>
       </section>
 
