@@ -51,21 +51,30 @@ export default function Developers() {
         </table>
       </div>
 
-      <Endpoint method="POST" path="/v1/remove">
+      <Endpoint method="POST" path="/v1/remove  (or /v1.0/removebg)">
         <p>
-          Synchronous cutout. Upload as multipart field <code>image_file</code> (same as remove.bg) or as a raw{" "}
-          <code>image/*</code> body. Max 25 MB; images over 16 MP are scaled down. Returns a transparent PNG at the original size, or
-          JSON with base64 when you add <code>?format=json</code>.
+          Synchronous cutout, drop-in compatible with remove.bg. Upload as multipart field <code>image_file</code>,{" "}
+          <code>image_file_b64</code>, or a raw <code>image/*</code> body. Max 25 MB; images over 16 MP are scaled down.
         </p>
-        <Code>{`curl -H "X-Api-Key: $NOBG_KEY" \\
+        <p>
+          Optional parameters (form fields or query string): <code>size</code> (<code>preview</code>, <code>regular</code>,{" "}
+          <code>full</code>, <code>auto</code>), <code>format</code> (<code>png</code>, <code>webp</code>, <code>jpg</code>,{" "}
+          <code>json</code>), <code>bg_color</code> (hex, e.g. <code>ffffff</code>), <code>crop</code> (<code>true</code>),{" "}
+          <code>crop_margin</code> (e.g. <code>10px</code> or <code>5%</code>).
+        </p>
+        <Code>{`# Migrating from remove.bg? Just swap the URL and API key:
+curl -H "X-Api-Key: $NOBG_KEY" \\
   -F image_file=@photo.jpg \\
-  -o photo-nobg.png ${API}/v1/remove`}</Code>
+  -F size=auto \\
+  -F crop=true \\
+  -o photo-nobg.png ${API}/v1.0/removebg`}</Code>
         <Code>{`import requests
 r = requests.post("${API}/v1/remove",
     headers={"X-Api-Key": KEY},
-    files={"image_file": open("photo.jpg", "rb")})
+    files={"image_file": open("photo.jpg", "rb")},
+    data={"format": "webp", "crop": "true"})
 r.raise_for_status()
-open("photo-nobg.png", "wb").write(r.content)`}</Code>
+open("photo-nobg.webp", "wb").write(r.content)`}</Code>
         <p>
           Response headers: <code>X-Width</code>, <code>X-Height</code>, <code>X-Processing-Ms</code>,{" "}
           <code>X-RateLimit-Remaining-Minute</code>, <code>X-RateLimit-Remaining-Day</code>.

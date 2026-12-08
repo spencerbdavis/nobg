@@ -8,7 +8,7 @@ import { isCached, type Model } from "./models";
 export const API_URL = (process.env.NEXT_PUBLIC_API_URL || "https://api.nobg.here").replace(/\/$/, "");
 
 export type Where = "device" | "server";
-export type CutoutResult = { png: Blob; bitmap: ImageBitmap; ms: number; where: Where; width: number; height: number; preview?: boolean };
+export type CutoutResult = { png?: Blob; bitmap: ImageBitmap; ms: number; where: Where; width: number; height: number; preview?: boolean };
 export type Progress =
   | { phase: "download"; model: Model; loaded: number; total: number; cached?: boolean }
   | { phase: "processing"; where: Where };

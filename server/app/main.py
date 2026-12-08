@@ -31,7 +31,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Res
 
 from . import db
 from .limits import PLAN_LIMITS, WEB_LIMITS, Compute, Limiter
-from .pipeline import BadImage, Remover
+from .pipeline import BadImage, RemoveOptions, Remover
 
 log = logging.getLogger("nobg")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -45,7 +45,7 @@ state: dict = {}
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    state["remover"] = Remover(os.getenv("NOBG_MODEL", "/models/isnet_general.onnx"), int(os.getenv("NOBG_THREADS", "4")))
+    state["remover"] = Remover(os.getenv("NOBG_MODEL", "/models/isnet_general.onnx"), int(os.getenv("NOBG_THREADS", "2")))
     await asyncio.to_thread(state["remover"].warmup)
     state["redis"] = aioredis.from_url(os.getenv("REDIS_URL", "redis://redis:6379/0"), socket_timeout=30, socket_connect_timeout=5)
     state["limiter"] = Limiter(state["redis"])
@@ -77,18 +77,38 @@ def client_ip(request: Request) -> str:
     return request.headers.get("cf-connecting-ip") or (request.client.host if request.client else "unknown")
 
 
-async def read_image(request: Request) -> bytes:
-    """Accept multipart field `image_file` (remove.bg compatible) or a raw image/* body."""
+def _bool_param(val: str | None) -> bool:
+    return (val or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+async def read_image_and_opts(request: Request) -> tuple[bytes, RemoveOptions, bool]:
+    """Accept multipart (`image_file`, `file`, or `image_file_b64`) or a raw image/* body, plus remove.bg-compatible options."""
     declared = request.headers.get("content-length")
     if declared and declared.isdigit() and int(declared) > MAX_UPLOAD + 1024 * 64:
         raise HTTPException(413, f"Image too large (max {MAX_UPLOAD // 1048576} MB).")
     ctype = request.headers.get("content-type", "")
+    qp = request.query_params
+    params: dict[str, str] = {k: qp.get(k, "") for k in ("size", "format", "bg_color", "crop", "crop_margin")}
     if ctype.startswith("multipart/form-data"):
-        form = await request.form(max_files=1, max_fields=5)
+        form = await request.form(max_files=1, max_fields=20)
+        for k in params:
+            v = form.get(k)
+            if isinstance(v, str) and v.strip():
+                params[k] = v.strip()
         f = form.get("image_file") or form.get("file")
-        if f is None or isinstance(f, str):
-            raise HTTPException(400, "Send the image as multipart field `image_file`.")
-        data = await f.read(MAX_UPLOAD + 1)
+        b64 = form.get("image_file_b64")
+        if f is not None and not isinstance(f, str):
+            data = await f.read(MAX_UPLOAD + 1)
+        elif isinstance(b64, str) and b64.strip():
+            raw_b64 = b64.strip()
+            if "," in raw_b64 and raw_b64.startswith("data:"):
+                raw_b64 = raw_b64.split(",", 1)[1]
+            try:
+                data = base64.b64decode(raw_b64, validate=True)
+            except Exception:
+                raise HTTPException(400, "Invalid base64 in `image_file_b64`.") from None
+        else:
+            raise HTTPException(400, "Send the image as multipart field `image_file` or `image_file_b64`.")
     elif ctype.startswith("image/") or ctype == "application/octet-stream":
         chunks, size = [], 0
         async for chunk in request.stream():
@@ -105,6 +125,20 @@ async def read_image(request: Request) -> bytes:
         raise HTTPException(413, f"Image too large (max {MAX_UPLOAD // 1048576} MB).")
     if not data:
         raise HTTPException(400, "Empty upload.")
+    want_json = params["format"].lower() == "json" or "application/json" in request.headers.get("accept", "")
+    img_fmt = "png" if params["format"].lower() in ("", "json") else params["format"].lower()
+    opts = RemoveOptions(
+        size=params["size"] or "auto",
+        format=img_fmt,
+        bg_color=params["bg_color"] or None,
+        crop=_bool_param(params["crop"]),
+        crop_margin=params["crop_margin"] or "0px",
+    )
+    return data, opts, want_json
+
+
+async def read_image(request: Request) -> bytes:
+    data, _, _ = await read_image_and_opts(request)
     return data
 
 
@@ -134,19 +168,19 @@ async def enforce(ident: str, per_min: int, per_day: int):
     return v
 
 
-async def run_cutout(data: bytes):
+async def run_cutout(data: bytes, opts: RemoveOptions | None = None):
     compute: Compute = state["compute"]
     if compute.busy:
         raise HTTPException(503, "Server is busy. Try again in a few seconds.", headers={"Retry-After": "5"})
     async with compute:
         try:
-            return await asyncio.to_thread(state["remover"].remove, data)
+            return await asyncio.to_thread(state["remover"].remove, data, opts)
         except BadImage as e:
             raise HTTPException(422, str(e)) from None
 
 
-def png_response(res, extra: dict) -> Response:
-    return Response(res.png, media_type="image/png", headers={
+def image_response(res, extra: dict) -> Response:
+    return Response(res.data, media_type=res.media_type, headers={
         "X-Width": str(res.width), "X-Height": str(res.height), "X-Processing-Ms": str(res.total_ms),
         "Cache-Control": "no-store", **extra,
     })
@@ -168,23 +202,24 @@ async def healthz():
 @api.post("/web/remove")
 async def web_remove(request: Request):
     v = await enforce(f"ip:{client_ip(request)}", *WEB_LIMITS)
-    data = await read_image(request)
-    res = await run_cutout(data)
+    data, opts, _ = await read_image_and_opts(request)
+    res = await run_cutout(data, opts)
     await db.log_usage("web_fallback", res.width * res.height / 1e6, res.total_ms, None)
-    return png_response(res, limit_headers(v))
+    return image_response(res, limit_headers(v))
 
 
 @api.post("/v1/remove")
-async def v1_remove(request: Request, format: str = "png", owner: db.KeyOwner = Depends(require_key)):
+@api.post("/v1.0/removebg")
+async def v1_remove(request: Request, owner: db.KeyOwner = Depends(require_key)):
     v = await enforce(f"key:{owner.key_id}", *PLAN_LIMITS.get(owner.plan_tier, PLAN_LIMITS["free"]))
-    data = await read_image(request)
-    res = await run_cutout(data)
+    data, opts, want_json = await read_image_and_opts(request)
+    res = await run_cutout(data, opts)
     await db.log_usage("api", res.width * res.height / 1e6, res.total_ms, owner, credits=1)
-    if format == "json":
-        return JSONResponse({"data": {"result_b64": base64.b64encode(res.png).decode(), "width": res.width,
+    if want_json:
+        return JSONResponse({"data": {"result_b64": base64.b64encode(res.data).decode(), "width": res.width,
                                       "height": res.height, "processing_ms": res.total_ms}},
                             headers=limit_headers(v))
-    return png_response(res, limit_headers(v))
+    return image_response(res, limit_headers(v))
 
 
 @api.post("/v1/jobs", status_code=202)

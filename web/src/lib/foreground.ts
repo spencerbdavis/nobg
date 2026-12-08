@@ -68,21 +68,44 @@ function toCanvas(data: ImageData) {
   return c;
 }
 
-/** img: full-res RGBA (alpha ignored). alpha: full-res RGBA mask (R channel used). Returns RGBA cutout. */
-export function foregroundEstimate(img: ImageData, alpha: Uint8ClampedArray, W: number, H: number): ImageData {
-  const s = Math.min(1, WORK / Math.max(W, H));
-  const w = Math.max(1, Math.round(W * s));
-  const h = Math.max(1, Math.round(H * s));
+/**
+ * img: full-res RGBA (mutated in-place and returned).
+ * alpha: full-res RGBA mask (R channel used).
+ * loImg / loAlpha: optional already-downsampled (sw x sh) RGBA image and [0..1] alpha matte
+ *   to avoid redundant full-resolution canvas copies.
+ */
+export function foregroundEstimate(
+  img: ImageData,
+  alpha: Uint8ClampedArray,
+  W: number,
+  H: number,
+  loImg?: Uint8ClampedArray,
+  loAlpha?: Float32Array,
+  sw?: number,
+  sh?: number,
+): ImageData {
+  let w: number;
+  let h: number;
+  let lo: Uint8ClampedArray;
+  let a: Float32Array;
+
+  if (loImg && loAlpha && sw && sh) {
+    w = sw;
+    h = sh;
+    lo = loImg;
+    a = loAlpha;
+  } else {
+    const s = Math.min(1, WORK / Math.max(W, H));
+    w = Math.max(1, Math.round(W * s));
+    h = Math.max(1, Math.round(H * s));
+    lo = resample(toCanvas(img), w, h).data;
+    const maskFull = new ImageData(W, H);
+    maskFull.data.set(alpha);
+    const loA = resample(toCanvas(maskFull), w, h).data;
+    a = new Float32Array(w * h);
+    for (let i = 0; i < w * h; i++) a[i] = loA[i * 4] / 255;
+  }
   const n = w * h;
-
-  // Low-res copies of the image and the mask.
-  const lo = resample(toCanvas(img), w, h).data;
-  const maskFull = new ImageData(W, H);
-  maskFull.data.set(alpha);
-  const loA = resample(toCanvas(maskFull), w, h).data;
-
-  const a = new Float32Array(n);
-  for (let i = 0; i < n; i++) a[i] = loA[i * 4] / 255;
 
   const side = Math.max(w, h) / 1024;
   const r1 = Math.max(3, Math.round(90 * side));
@@ -127,19 +150,25 @@ export function foregroundEstimate(img: ImageData, alpha: Uint8ClampedArray, W: 
   }
   for (let i = 0; i < n; i++) fgField.data[i * 4 + 3] = bgField.data[i * 4 + 3] = 255;
 
-  // Upsample the smooth fields and combine at full resolution.
+  // Upsample the smooth fields and combine in-place at full resolution.
   const FG = resample(toCanvas(fgField), W, H).data;
   const BG = resample(toCanvas(bgField), W, H).data;
-  const src = img.data;
-  const out = new ImageData(W, H);
-  const o = out.data;
+  const o = img.data;
   for (let i = 0, N = W * H * 4; i < N; i += 4) {
-    const ai = alpha[i] / 255;
-    for (let c = 0; c < 3; c++) {
-      const f = FG[i + c];
-      o[i + c] = f + ai * (src[i + c] - ai * f - (1 - ai) * BG[i + c]);
+    const a8 = alpha[i];
+    if (a8 === 0) {
+      o[i] = o[i + 1] = o[i + 2] = o[i + 3] = 0;
+    } else if (a8 >= 254) {
+      o[i + 3] = a8;
+    } else {
+      const ai = a8 / 255;
+      const inv = 1 - ai;
+      const f0 = FG[i], f1 = FG[i + 1], f2 = FG[i + 2];
+      o[i] = f0 + ai * (o[i] - ai * f0 - inv * BG[i]);
+      o[i + 1] = f1 + ai * (o[i + 1] - ai * f1 - inv * BG[i + 1]);
+      o[i + 2] = f2 + ai * (o[i + 2] - ai * f2 - inv * BG[i + 2]);
+      o[i + 3] = a8;
     }
-    o[i + 3] = alpha[i];
   }
-  return out;
+  return img;
 }

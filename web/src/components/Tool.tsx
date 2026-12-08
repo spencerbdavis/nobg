@@ -4,12 +4,22 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { hasWebGPU, isModelReady, onProgress, preload, removeBackground, type CutoutResult, type Where } from "@/lib/engine";
 
 type Bg = { kind: "none" } | { kind: "color"; color: string } | { kind: "blur" };
+type OutFmt = "png" | "webp" | "jpeg";
 type Dl = { loaded: number; total: number };
 type Dls = { quick?: Dl; full?: Dl };
+type BatchItem = {
+  id: number;
+  name: string;
+  file: Blob;
+  src: string;
+  status: "queued" | "working" | "done" | "error";
+  res?: CutoutResult;
+  error?: string;
+};
 type State =
   | { s: "idle" }
   | { s: "working"; src: string; name: string; file: Blob; where?: Where; dl?: Dls }
-  | { s: "done"; src: string; name: string; file: Blob; out: string; res: CutoutResult; dl?: Dls }
+  | { s: "done"; src: string; name: string; file: Blob; res: CutoutResult; dl?: Dls }
   | { s: "error"; src?: string; name?: string; file?: Blob; message: string };
 
 const SAMPLES = [
@@ -64,39 +74,86 @@ function blurred(src: CanvasImageSource, W: number, H: number) {
   return out;
 }
 
-async function composite(res: CutoutResult, original: Blob, bg: Bg): Promise<Blob> {
-  const { width: W, height: H } = res.bitmap;
+function findCropBounds(bitmap: ImageBitmap): { x: number; y: number; w: number; h: number } {
+  const { width: W, height: H } = bitmap;
   const c = document.createElement("canvas");
   c.width = W;
   c.height = H;
+  const ctx = c.getContext("2d", { willReadFrequently: true })!;
+  ctx.drawImage(bitmap, 0, 0);
+  const d = ctx.getImageData(0, 0, W, H).data;
+  let x0 = W, y0 = H, x1 = -1, y1 = -1;
+  for (let y = 0; y < H; y++) {
+    const row = y * W * 4;
+    for (let x = 0; x < W; x++) {
+      if (d[row + x * 4 + 3] > 10) {
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+      }
+    }
+  }
+  if (x1 < x0 || y1 < y0) return { x: 0, y: 0, w: W, h: H };
+  return { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 };
+}
+
+async function encodeCutout(
+  res: CutoutResult,
+  original: Blob,
+  bg: Bg,
+  fmt: OutFmt,
+  crop: boolean,
+): Promise<Blob> {
+  // Fast path: server already returned PNG and no edits requested.
+  if (res.png && bg.kind === "none" && fmt === "png" && !crop) return res.png;
+  const { width: W, height: H } = res.bitmap;
+  const box = crop ? findCropBounds(res.bitmap) : { x: 0, y: 0, w: W, h: H };
+  const c = document.createElement("canvas");
+  c.width = box.w;
+  c.height = box.h;
   const ctx = c.getContext("2d")!;
   if (bg.kind === "color") {
     ctx.fillStyle = bg.color;
-    ctx.fillRect(0, 0, W, H);
+    ctx.fillRect(0, 0, box.w, box.h);
   } else if (bg.kind === "blur") {
     const orig = await createImageBitmap(original, { imageOrientation: "from-image" });
-    ctx.drawImage(blurred(orig, W, H), 0, 0);
+    ctx.drawImage(blurred(orig, W, H), -box.x, -box.y);
     orig.close();
   }
-  ctx.drawImage(res.bitmap, 0, 0, W, H);
-  return new Promise((resolve, reject) => c.toBlob((b) => (b ? resolve(b) : reject(new Error("encode failed"))), "image/jpeg", 0.92));
+  ctx.drawImage(res.bitmap, box.x, box.y, box.w, box.h, 0, 0, box.w, box.h);
+  const mime = fmt === "jpeg" ? "image/jpeg" : fmt === "webp" ? "image/webp" : "image/png";
+  const quality = fmt === "png" ? undefined : 0.92;
+  return new Promise((resolve, reject) =>
+    c.toBlob((b) => (b ? resolve(b) : reject(new Error("encode failed"))), mime, quality),
+  );
 }
 
 export default function Tool() {
   const [state, setState] = useState<State>({ s: "idle" });
   const [bg, setBg] = useState<Bg>({ kind: "none" });
+  const [fmt, setFmt] = useState<OutFmt>("png");
+  const [crop, setCrop] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [batch, setBatch] = useState<BatchItem[]>([]);
   const [pos, setPos] = useState(1); // fraction of width showing the result (from the left)
   const [dragOver, setDragOver] = useState(false);
   const [gpu, setGpu] = useState<boolean | null>(null);
   const [busyDl, setBusyDl] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const stage = useRef<HTMLDivElement>(null);
+  const outCanvas = useRef<HTMLCanvasElement>(null);
   const run = useRef(0);
   const urls = useRef<string[]>([]);
 
   useEffect(() => {
     hasWebGPU().then(setGpu);
-    return onProgress((p) => {
+    // Warm up the model on idle so the first cutout is faster.
+    const idle =
+      typeof window !== "undefined" && "requestIdleCallback" in window
+        ? (window as Window & { requestIdleCallback: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback(() => preload(), { timeout: 2500 })
+        : setTimeout(() => preload(), 1500);
+    const unsub = onProgress((p) => {
       setState((st) => {
         if (p.phase === "download") {
           if (st.s !== "working" && !(st.s === "done" && st.res.preview)) return st;
@@ -106,7 +163,28 @@ export default function Tool() {
         return st.s === "working" ? { ...st, where: p.where } : st;
       });
     });
+    return () => {
+      unsub();
+      if (typeof window !== "undefined" && "cancelIdleCallback" in window && typeof idle === "number") {
+        (window as Window & { cancelIdleCallback: (id: number) => void }).cancelIdleCallback(idle);
+      } else {
+        clearTimeout(idle as ReturnType<typeof setTimeout>);
+      }
+    };
   }, []);
+
+  // Paint the ImageBitmap directly to canvas (zero PNG encoding delay for display).
+  const doneBitmap = state.s === "done" ? state.res.bitmap : null;
+  useEffect(() => {
+    const c = outCanvas.current;
+    if (!c || !doneBitmap) return;
+    c.width = doneBitmap.width;
+    c.height = doneBitmap.height;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, c.width, c.height);
+    ctx.drawImage(doneBitmap, 0, 0);
+  }, [doneBitmap]);
 
   // Bring the stage into view when work starts (the hero can push it below the fold).
   const working = state.s === "working";
@@ -158,16 +236,14 @@ export default function Tool() {
     try {
       const res = await removeBackground(file, (preview) => {
         if (id !== run.current) return preview.bitmap.close();
-        const out = keepUrl(URL.createObjectURL(preview.png));
-        setState((st) => ({ s: "done", src, name, file, out, res: preview, dl: st.s === "working" ? st.dl : undefined }));
+        setState((st) => ({ s: "done", src, name, file, res: preview, dl: st.s === "working" ? st.dl : undefined }));
         shown = true;
         reveal();
       });
       if (id !== run.current) return;
-      const out = keepUrl(URL.createObjectURL(res.png));
       setState((st) => {
         if (st.s === "done" && st.res.preview) st.res.bitmap.close();
-        return { s: "done", src, name, file, out, res };
+        return { s: "done", src, name, file, res };
       });
       if (!shown) reveal();
       track("cutout-done", { ms: Math.round(res.ms) });
@@ -177,16 +253,53 @@ export default function Tool() {
     }
   }, []);
 
+  const processBatch = useCallback(async (images: File[]) => {
+    const id = ++run.current;
+    clearUrls();
+    const items: BatchItem[] = images.map((f, idx) => ({
+      id: idx,
+      name: baseName(f.name),
+      file: f,
+      src: keepUrl(URL.createObjectURL(f)),
+      status: "queued",
+    }));
+    setBatch(items);
+    for (let i = 0; i < items.length; i++) {
+      if (id !== run.current) return;
+      const item = items[i];
+      setBatch((b) => b.map((x) => (x.id === item.id ? { ...x, status: "working" } : x)));
+      setState({ s: "working", src: item.src, name: item.name, file: item.file });
+      try {
+        const res = await removeBackground(item.file);
+        if (id !== run.current) {
+          res.bitmap.close();
+          return;
+        }
+        setBatch((b) => b.map((x) => (x.id === item.id ? { ...x, status: "done", res } : x)));
+        setState({ s: "done", src: item.src, name: item.name, file: item.file, res });
+        setPos(1);
+      } catch (e) {
+        if (id !== run.current) return;
+        const msg = (e as Error).message || "Failed";
+        setBatch((b) => b.map((x) => (x.id === item.id ? { ...x, status: "error", error: msg } : x)));
+      }
+    }
+  }, []);
+
   const takeFiles = useCallback(
     (files: FileList | File[] | null | undefined) => {
-      const f = files && Array.from(files).find((x) => x.type.startsWith("image/"));
-      if (f) {
-        track("image-uploaded", { source: "file" });
-        process(f, baseName(f.name));
+      const imgs = files ? Array.from(files).filter((x) => x.type.startsWith("image/")) : [];
+      if (imgs.length) track("image-uploaded", { source: "file", count: imgs.length });
+      if (imgs.length > 1) {
+        processBatch(imgs);
+      } else if (imgs.length === 1) {
+        setBatch([]);
+        process(imgs[0], baseName(imgs[0].name));
+      } else if (files && files.length) {
+        setState({ s: "error", message: "That doesn’t look like an image. Try a JPG, PNG or WebP." });
       }
-      else if (files && files.length) setState({ s: "error", message: "That doesn’t look like an image. Try a JPG, PNG or WebP." });
     },
-    [process],
+    [process, processBatch],
   );
 
   // Global paste + full-window drag and drop.
@@ -242,6 +355,7 @@ export default function Tool() {
   const reset = () => {
     run.current++;
     clearUrls();
+    setBatch([]);
     setState({ s: "idle" });
     setBg({ kind: "none" });
   };
@@ -260,10 +374,43 @@ export default function Tool() {
   const download = async (withBg: boolean) => {
     if (state.s !== "done") return;
     track("result-downloaded", { bg: withBg ? bg.kind : "none" });
-    if (!withBg || bg.kind === "none") return save(state.res.png, `${state.name}-nobg.png`);
     setBusyDl(true);
     try {
-      save(await composite(state.res, state.file, bg), `${state.name}-nobg.jpg`);
+      const useBg: Bg = withBg ? bg : { kind: "none" };
+      const useFmt: OutFmt = useBg.kind === "none" ? (fmt === "jpeg" ? "png" : fmt) : fmt === "png" ? "jpeg" : fmt;
+      const ext = useFmt === "jpeg" ? "jpg" : useFmt;
+      const blob = await encodeCutout(state.res, state.file, useBg, useFmt, crop);
+      save(blob, `${state.name}-nobg.${ext}`);
+    } finally {
+      setBusyDl(false);
+    }
+  };
+
+  const copyToClipboard = async () => {
+    if (state.s !== "done" || typeof ClipboardItem === "undefined" || !navigator.clipboard?.write) return;
+    setBusyDl(true);
+    try {
+      const blob = await encodeCutout(state.res, state.file, bg, "png", crop);
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } finally {
+      setBusyDl(false);
+    }
+  };
+
+  const downloadAllBatch = async () => {
+    setBusyDl(true);
+    try {
+      const useFmt: OutFmt = bg.kind === "none" ? (fmt === "jpeg" ? "png" : fmt) : fmt === "png" ? "jpeg" : fmt;
+      const ext = useFmt === "jpeg" ? "jpg" : useFmt;
+      for (const item of batch) {
+        if (item.status === "done" && item.res) {
+          const blob = await encodeCutout(item.res, item.file, bg, useFmt, crop);
+          save(blob, `${item.name}-nobg.${ext}`);
+          await new Promise((r) => setTimeout(r, 120));
+        }
+      }
     } finally {
       setBusyDl(false);
     }
@@ -285,6 +432,7 @@ export default function Tool() {
         ref={fileInput}
         type="file"
         accept={ACCEPT}
+        multiple
         className="hidden"
         onChange={(e) => {
           takeFiles(e.target.files);
@@ -365,8 +513,7 @@ export default function Tool() {
                     // eslint-disable-next-line @next/next/no-img-element
                     <img src={state.src} alt="" className="absolute inset-0 size-full scale-110 object-cover blur-xl" draggable={false} />
                   )}
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img src={state.out} alt="Background removed" className="absolute inset-0 size-full" draggable={false} />
+                  <canvas ref={outCanvas} aria-label="Background removed" className="absolute inset-0 size-full" />
                 </div>
               )}
 
@@ -496,23 +643,100 @@ export default function Tool() {
             )}
 
             {state.s === "done" && (
-              <div className="flex flex-col gap-2">
-                <button
-                  onClick={() => download(false)}
-                  className="rounded-full bg-accent px-6 py-4 text-lg font-semibold text-accent-ink shadow-[0_8px_24px_-8px_var(--accent)] transition hover:brightness-105 active:scale-[0.98]"
-                >
-                  Download PNG
-                </button>
-                {bg.kind !== "none" && (
-                  <button
-                    onClick={() => download(true)}
-                    disabled={busyDl}
-                    className="rounded-full border border-line bg-card px-6 py-3 font-semibold transition hover:border-ink disabled:opacity-60"
+              <div className="flex flex-col gap-3">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <label className="flex cursor-pointer items-center gap-2 text-muted select-none">
+                    <input
+                      type="checkbox"
+                      checked={crop}
+                      onChange={(e) => setCrop(e.target.checked)}
+                      className="size-4 accent-accent"
+                    />
+                    Trim transparent edges
+                  </label>
+                  <select
+                    value={bg.kind === "none" ? (fmt === "jpeg" ? "png" : fmt) : fmt === "png" ? "jpeg" : fmt}
+                    onChange={(e) => setFmt(e.target.value as OutFmt)}
+                    aria-label="Output format"
+                    className="rounded-lg border border-line bg-card px-2 py-1 font-mono text-xs"
                   >
-                    {busyDl ? "Preparing…" : "Download with background"}
+                    {bg.kind === "none" ? (
+                      <>
+                        <option value="png">PNG</option>
+                        <option value="webp">WebP</option>
+                      </>
+                    ) : (
+                      <>
+                        <option value="jpeg">JPG</option>
+                        <option value="webp">WebP</option>
+                      </>
+                    )}
+                  </select>
+                </div>
+
+                <div className="flex flex-col gap-2">
+                  <button
+                    onClick={() => download(false)}
+                    disabled={busyDl}
+                    className="rounded-full bg-accent px-6 py-4 text-lg font-semibold text-accent-ink shadow-[0_8px_24px_-8px_var(--accent)] transition hover:brightness-105 active:scale-[0.98] disabled:opacity-60"
+                  >
+                    {busyDl ? "Preparing…" : `Download ${fmt === "webp" ? "WebP" : "PNG"}`}
                   </button>
-                )}
-                <p className="text-center text-xs text-muted">Full resolution. No watermark.</p>
+                  <div className="flex gap-2">
+                    <button
+                      onClick={copyToClipboard}
+                      disabled={busyDl}
+                      className="flex-1 rounded-full border border-line bg-card px-4 py-2.5 text-sm font-semibold transition hover:border-ink disabled:opacity-60"
+                    >
+                      {copied ? "Copied!" : "Copy PNG"}
+                    </button>
+                    {bg.kind !== "none" && (
+                      <button
+                        onClick={() => download(true)}
+                        disabled={busyDl}
+                        className="flex-1 rounded-full border border-line bg-card px-4 py-2.5 text-sm font-semibold transition hover:border-ink disabled:opacity-60"
+                      >
+                        With bg
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-center text-xs text-muted">Full resolution. No watermark.</p>
+                </div>
+              </div>
+            )}
+
+            {batch.length > 1 && (
+              <div className="rounded-2xl border border-line bg-card p-3 text-xs">
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="font-semibold">
+                    Batch ({batch.filter((x) => x.status === "done").length}/{batch.length})
+                  </span>
+                  <button
+                    onClick={downloadAllBatch}
+                    disabled={busyDl || !batch.some((x) => x.status === "done")}
+                    className="font-semibold text-accent hover:underline disabled:opacity-50"
+                  >
+                    Download all
+                  </button>
+                </div>
+                <div className="flex max-h-40 flex-col gap-1.5 overflow-y-auto">
+                  {batch.map((item) => (
+                    <button
+                      key={item.id}
+                      onClick={() =>
+                        item.status === "done" &&
+                        item.res &&
+                        setState({ s: "done", src: item.src, name: item.name, file: item.file, res: item.res })
+                      }
+                      className="flex items-center justify-between rounded-lg px-2 py-1 text-left hover:bg-paper"
+                    >
+                      <span className="truncate pr-2">{item.name}</span>
+                      <span className="shrink-0 font-mono text-[11px] text-muted">
+                        {item.status === "done" && item.res ? fmtTime(item.res.ms) : item.status}
+                      </span>
+                    </button>
+                  ))}
+                </div>
               </div>
             )}
 

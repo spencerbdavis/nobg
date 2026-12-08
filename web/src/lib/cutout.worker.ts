@@ -20,6 +20,7 @@ ort.env.wasm.wasmPaths = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ort.env
 ort.env.logLevel = "error";
 
 const sessions: Partial<Record<Model, Promise<ort.InferenceSession>>> = {};
+const downloads: Partial<Record<Model, Promise<ArrayBuffer>>> = {};
 
 async function fetchModel(model: Model): Promise<ArrayBuffer> {
   const { url, bytes } = MODELS[model];
@@ -63,9 +64,11 @@ function getSession(model: Model) {
   let s = sessions[model];
   if (!s) {
     s = (async () => {
-      // Don't let the 90 MB download compete for bandwidth with the quick preview model.
-      if (model === "full" && sessions.quick) await sessions.quick.catch(() => {});
-      const buf = await fetchModel(model);
+      // Don't let the 90 MB download compete for bandwidth with the quick preview download
+      // (but don't wait for quick's WASM compilation to finish).
+      if (model === "full" && downloads.quick) await downloads.quick.catch(() => {});
+      const dl = (downloads[model] ||= fetchModel(model));
+      const buf = await dl;
       // MODNet runs on the CPU (wasm): ORT Web's WebGPU kernels give a wrong matte for it in both
       // fp16 and fp32 (checked against onnxruntime CPU), while wasm matches and takes about 1 s.
       const sess = await ort.InferenceSession.create(buf, {
@@ -152,9 +155,12 @@ async function cutout(src: ImageBitmap, model: Model) {
     }
     span = Math.max(hi - lo, 1e-6);
   }
+  const matte = new Float32Array(n);
   const mask = new ImageData(mw, mh);
   for (let i = 0; i < n; i++) {
-    const a = ((data[i] - lo) / span) * 255;
+    const v = Math.min(1, Math.max(0, (data[i] - lo) / span));
+    matte[i] = v;
+    const a = v * 255;
     const j = i * 4;
     mask.data[j] = mask.data[j + 1] = mask.data[j + 2] = a;
     mask.data[j + 3] = 255;
@@ -166,12 +172,12 @@ async function cutout(src: ImageBitmap, model: Model) {
   uctx.drawImage(small, 0, 0, W, H);
   const alpha = uctx.getImageData(0, 0, W, H).data;
 
-  // Strip background colour spill from soft edges, then write alpha.
-  const rgba = foregroundEstimate(img, alpha, W, H);
+  // Strip background colour spill from soft edges in-place, reusing the low-res px & matte.
+  const rgba = foregroundEstimate(img, alpha, W, H, px, matte, mw, mh);
   fctx.putImageData(rgba, 0, 0);
-  const png = await full.convertToBlob({ type: "image/png" });
+  // Defer PNG encoding until Download so display is instant.
   const bitmap = full.transferToImageBitmap();
-  return { png, bitmap, ms: Math.round(performance.now() - t1) };
+  return { bitmap, ms: Math.round(performance.now() - t1) };
 }
 
 self.onmessage = async (e: MessageEvent) => {
