@@ -26,8 +26,8 @@ browser ──(WebGPU)──> cutout on device             model: /models/*.bin 
 
 | Layer | What |
 |---|---|
-| Web (`web/`) | Next.js and Tailwind on Vercel. The model runs in a Web Worker via ONNX Runtime Web (WebGPU). |
-| Inference (`server/`) | FastAPI, ONNX Runtime (CPU), Redis rate limits and job queue, Postgres for keys and usage. Docker Compose on a small home server, reachable only through a Cloudflare Tunnel. |
+| Web (`web/`) | Next.js and Tailwind, shipped as a standalone Docker image (`web/Dockerfile`, ~430 MB) with zero-downtime rolling deploys on a self-hosted Coolify server behind Cloudflare. The model runs in a Web Worker via ONNX Runtime Web (WebGPU). |
+| Inference (`server/`) | FastAPI, ONNX Runtime (CPU), Redis rate limits and job queue, Postgres for keys and usage. Docker Compose on a dedicated CPU server, reachable only through a Cloudflare Tunnel. |
 | Model | [ISNet / DIS](https://github.com/xuebinqin/DIS) general-use (Apache-2.0). The browser gets an fp16 build (`tools/make_web_model.py`, reproducible and checksum-verified). |
 | Preview model | [MODNet](https://github.com/ZHKKKe/MODNet) portrait matting (Apache-2.0), fp16, 13 MB. Only for the first-visit preview. It runs on the CPU (wasm) because ONNX Runtime Web's WebGPU kernels produce a wrong matte for it. |
 
@@ -38,11 +38,11 @@ The cutout pipeline is identical on device and server, and their outputs differ 
 3. Two-pass blur-fusion foreground estimation, which strips background colour spill from soft edges. The browser
    computes the smooth fields at ≤1024 px and combines them at full resolution, so memory stays low on phones.
 
-Uploads go straight from the browser to the API, never through Vercel, whose function bodies are capped at 4.5 MB.
+Uploads go straight from the browser to the API, never through the web server.
 
 ### Why not BiRefNet?
 
-It's sharper on hair, but on a CPU-only home server it took 16 s and 6.8 GB of RAM per image. In the browser, ONNX Runtime
+It's sharper on hair, but on a CPU-only server it took 16 s and 6.8 GB of RAM per image. In the browser, ONNX Runtime
 Web's WebGPU kernels exceed Chrome's 10-storage-buffer limit on BiRefNet's wide Split/Concat nodes. Rewriting those nodes
 gets past that, but the model then runs out of WASM heap. `NEXT_PUBLIC_MODEL_URL` lets you swap the browser model without
 code changes once that improves.
@@ -83,6 +83,9 @@ overlap for a zero-downtime cutover.
 
 ```bash
 cd web && pnpm install && pnpm dev
+
+# production image (what the server deploys); SOURCE_COMMIT becomes NEXT_DEPLOYMENT_ID
+docker build --build-arg SOURCE_COMMIT=$(git rev-parse HEAD) -t nobg-web web && docker run -p 3000:3000 nobg-web
 ```
 
 Env: `NEXT_PUBLIC_API_URL` (default `https://api.nobg.here`), `NEXT_PUBLIC_MODEL_URL` (default
@@ -90,7 +93,8 @@ Env: `NEXT_PUBLIC_API_URL` (default `https://api.nobg.here`), `NEXT_PUBLIC_MODEL
 
 ## API
 
-`POST /v1/remove` (multipart `image_file` or raw body), `POST /v1/jobs` and `GET /v1/jobs/{id}[/result]`, `GET /v1/usage`.
+`POST /v1/remove` (multipart `image_file` or `image_file_b64`, or a raw body), its remove.bg-compatible alias `POST /v1.0/removebg`
+(`size`, `format` png/webp/jpg/json, `bg_color`, `crop`, `crop_margin`), `POST /v1/jobs` and `GET /v1/jobs/{id}[/result]`, `GET /v1/usage`.
 Keys look like `bg_live_…` and are stored only as SHA-256 hashes. Limits are Redis sliding windows per key (free 10/min and
 100/day, personal 30 and 1,000, pro 60 and 10,000) and per IP for the web fallback (8/min, 60/day).
 Full docs: [nobg.here/developers](https://nobg.here/developers).
